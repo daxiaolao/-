@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾光故事</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:640px;padding:22px 18px 48px;background:#faf8f3;color:#222e2a;font:15px/1.55 sans-serif}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{margin-bottom:25px;font-weight:bold;font-size:20px}
+button,input,textarea{font:inherit;border:0;border-radius:13px;padding:12px;min-width:0}
+button{background:#e4ece5;color:#205744;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5}
+input,textarea{background:white;border:1px solid #dddeda;width:100%;color:#223730}
+button.primary{background:#14604c;color:white;width:100%;margin:12px 0}
+small,p,#notice{color:#596962;font-size:14px}
+#notice{margin:10px 0;color:#934619}
+h1{font: bold 29px/1.3 serif;margin:12px 0}
+h2{font-size:18px}
+#empty{background:#e7eee6;padding:35px 20px 24px;text-align:center;border-radius:24px;margin:22px 0}
+#empty b{display:block;font-size:50px;color:#317259}
+#grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:16px 0}
+article{background:white;border-radius:16px;overflow:hidden;padding:10px;overflow-wrap:anywhere;margin-bottom:12px}
+article img{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:10px;display:block;margin-bottom:8px}
+article button{padding:7px 10px;font-size:14px}
+article.selected{box-shadow:inset 0 0 0 2px #23765b}
+#grid article{margin:0}
+#grid small{display:block;margin:6px 0}
+#viewer{position:fixed;inset:0;background:#111916;color:white;text-align:center;padding:25px 16px;overflow:auto}
+#slide{width:100%;height:60vh;object-fit:contain}
+#caption{font-size:19px;margin:16px 0;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+<header>拾光故事<button id="settings">离线试用</button></header>
+<section id="config" hidden>
+<label>项目后端地址<input id="url" type="url" placeholder="https://你的服务器"></label>
+<p>留空使用离线模式。联网后导入的照片会压缩并上传至该服务，描述和主题也会提交。请仅使用获授权的照片。切换模式会清空当前相册。</p>
+<button id="save">保存设置</button> <button id="cancel">取消</button>
+</section>
+<div id="notice" role="status"></div>
+<main id="album">
+<div class="row"><h1>我的相册</h1><button id="add">＋ 导入照片</button></div>
+<input hidden id="files" type="file" accept="image/*" multiple>
+<div id="empty"><b>＋</b><h2>从一张照片开始</h2>最多导入 10 张照片<br><small>本次试用的照片和草稿仅在当前会话保留</small></div>
+<section id="tools" hidden>
+<p id="hint"></p>
+<div class="row"><input type="search" id="query" placeholder="描述想找的画面"><button id="search" style="flex:none">搜图</button></div>
+<div class="row"><small id="count"></small><button id="choose">只选搜索结果</button></div>
+<div id="grid"></div>
+<label>故事主题<input id="theme" placeholder="例如，感谢后台伙伴"></label>
+<button class="primary" id="create">生成故事</button>
+<button id="resume" hidden>继续编辑已有草稿</button>
+</section>
+</main>
+<section id="editor" hidden>
+<button id="back">‹ 返回相册</button>
+<h1 id="title"></h1><div id="segments"></div>
+<button class="primary" id="play">播放故事</button>
+</section>
+<section id="viewer" hidden>
+<div class="row"><span id="position"></span><button id="close">退出预览</button></div>
+<img id="slide"><div id="caption"></div>
+<button id="prev">上一张</button> <button id="pause">暂停</button> <button id="next">下一张</button>
+</section>
+<script>
+const el = id => document.getElementById(id)
+const photos = [], selected = new Set()
+let endpoint = localStorage.getItem('server') || ''
+let draft = [], index = 0, timer, results = null
+function notice(text){ el('notice').textContent = text }
+function node(tag, text){
+  const element = document.createElement(tag)
+  element.textContent = text
+  return element
+}
+function button(text, action){
+  const item = node('button', text)
+  item.onclick = action
+  return item
+}
+function image(photo){
+  const img = document.createElement('img')
+  img.src = photo.url
+  return img
+}
+async function task(action){
+  const controls = document.querySelectorAll('button,input,textarea')
+  controls.forEach(c => c.disabled = true)
+  notice('处理中…')
+  try { await action() }
+  catch(error){ notice('操作失败，请检查网络和接口格式。' + error.message) }
+  finally { controls.forEach(c => c.disabled = false) }
+}
+async function post(path, body){
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 60000)
+  try {
+    const options = {method:'POST',signal:controller.signal,body}
+    if (!(body instanceof FormData)){
+      options.headers = {'Content-Type':'application/json'}
+      options.body = JSON.stringify(body)
+    }
+    const response = await fetch(endpoint + path, options)
+    if (!response.ok) throw Error('HTTP ' + response.status)
+    return await response.json()
+  } finally { clearTimeout(timeout) }
+}
+el('settings').onclick = () => {
+  el('config').hidden = false
+  el('url').value = endpoint
+}
+el('cancel').onclick = () => el('config').hidden = true
+el('save').onclick = () => {
+  const url = el('url').value.trim().replace(/\/+$/, '')
+  if (url && (!url.startsWith('https://') || !el('url').checkValidity())) return notice('请填写 HTTPS 地址')
+  if (url !== endpoint){
+    if (photos.length && !confirm('切换会清空本次照片和草稿，继续吗？')) return
+    localStorage.setItem('server',url)
+    location.reload()
+  }
+  el('config').hidden = true
+}
+el('settings').textContent = endpoint ? '联网模式' : '离线试用'
+el('hint').textContent = endpoint ? '点击照片查看分析结果，勾选照片生成故事。' : '离线模式使用文件名和手动描述搜图，按模板生成旁白。'
+el('add').onclick = el('empty').onclick = () => el('files').click()
+async function resize(file){
+  const src = URL.createObjectURL(file)
+  try {
+    const img = new Image()
+    await new Promise((resolve,reject) => {
+      img.onload = resolve
+      img.onerror = () => reject(Error('无法读取图片'))
+      img.src = src
+    })
+    const scale = Math.min(1,1440/Math.max(img.width,img.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1,Math.round(img.width*scale))
+    canvas.height = Math.max(1,Math.round(img.height*scale))
+    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height)
+    const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',0.85))
+    if (!blob) throw Error('压缩失败')
+    return blob
+  } finally { URL.revokeObjectURL(src) }
+}
+async function analyze(photo){
+  const form = new FormData()
+  form.append('file',photo.blob,'image.jpg')
+  form.append('client_id',photo.key)
+  try {
+    const data = await post('/analyze',form)
+    if (!data.photo_id || typeof data.summary !== 'string') throw Error('识图字段缺失')
+    photo.id = String(data.photo_id)
+    photo.summary = data.summary
+    photo.detail = [data.scene,...(data.actions || []),...(data.visible_text || [])].filter(Boolean).join(' · ')
+    photo.state = '已分析'
+    selected.add(photo)
+  } catch(error){ photo.state = '分析失败' }
+}
+el('files').onchange = event => task(async () => {
+  const files = Array.from(event.target.files)
+  event.target.value = ''
+  let skipped = 0
+  for (const file of files){
+    const fingerprint = [file.name,file.size,file.lastModified].join('-')
+    if (photos.length >= 10 || photos.some(p => p.fingerprint === fingerprint)){ skipped++; continue }
+    let blob
+    try { blob = await resize(file) } catch { skipped++; continue }
+    const key = Date.now() + '-' + photos.length
+    const photo = {key,fingerprint,blob,url:URL.createObjectURL(blob),name:file.name,
+      summary:'',detail:'',note:'',state:'待补充描述',id:key}
+    photos.push(photo)
+    notice('正在处理第 ' + photos.length + ' 张照片…')
+    if (endpoint) await analyze(photo)
+    else selected.add(photo)
+  }
+  notice(skipped ? '已跳过 ' + skipped + ' 张重复、超限或无法读取的照片' : '')
+  resetSearch()
+})
+function resetSearch(){
+  results = null
+  el('query').value = ''
+  render()
+}
+function metadata(p){
+  return {photo_id:p.id,summary:p.summary,details:p.detail,note:p.note}
+}
+function render(){
+  el('empty').hidden = !!photos.length
+  el('tools').hidden = !photos.length
+  const grid = el('grid')
+  grid.replaceChildren()
+  const rows = results || photos.map(photo => ({photo}))
+  el('count').textContent = '显示 ' + rows.length + ' 张 · 已选 ' + selected.size
+  el('choose').hidden = !results
+  if (!rows.length) grid.append(node('p','没有匹配的照片'))
+  for (const {photo,reason} of rows){
+    const card = node('article','')
+    if (selected.has(photo)) card.className = 'selected'
+    const img = image(photo)
+    const detail = node('details','')
+    detail.append(node('summary',photo.note || photo.summary || photo.name),node('p',photo.detail))
+    const note = node('textarea','')
+    note.placeholder = '补充照片描述'
+    note.value = photo.note
+    detail.append(note,button('保存描述',()=>{
+      photo.note = note.value.trim()
+      if (!endpoint) photo.state = photo.note ? '已备注' : '待补充描述'
+      resetSearch()
+    }))
+    img.onclick = () => detail.open = !detail.open
+    card.append(img,detail,node('small',reason || photo.state))
+    if (photo.state === '分析失败'){
+      card.append(button('重试',()=>task(async()=>{await analyze(photo);notice('');resetSearch()})))
+    } else {
+      card.append(button(selected.has(photo)?'✓ 已选':'选择',()=>{
+        if (selected.has(photo)) selected.delete(photo)
+        else selected.add(photo)
+        render()
+      }))
+    }
+    grid.append(card)
+  }
+}
+el('choose').onclick = () => {
+  selected.clear()
+  results.forEach(row => selected.add(row.photo))
+  render()
+}
+el('query').oninput = () => { results = null; render() }
+el('search').onclick = () => task(async()=>{
+  const query = el('query').value.trim()
+  notice('')
+  if (!query) return resetSearch()
+  const ready = photos.filter(p => p.state !== '分析失败')
+  if (endpoint){
+    const data = await post('/search',{query,photos:ready.map(metadata)})
+    results = data.results.map(row => ({
+      photo:ready.find(p => p.id === String(row.photo_id)),reason:row.reason
+    })).filter(row => row.photo)
+  } else {
+    results = ready.filter(p => (p.name+' '+p.note).toLowerCase().includes(query.toLowerCase()))
+      .map(photo=>({photo,reason:'匹配文字：'+query}))
+  }
+  render()
+})
+el('create').onclick = () => task(async()=>{
+  const theme = el('theme').value.trim()
+  if (!theme || !selected.size) return notice('请选择照片并填写故事主题')
+  if (draft.length && !confirm('重新生成会替换已有草稿，继续吗？')) return notice('')
+  const chosen = [...selected]
+  let story
+  if (endpoint) story = await post('/story',{theme,photos:chosen.map(metadata)})
+  else story = {title:theme,segments:chosen.slice(0,3).map((p,i)=>({
+    photo_id:p.id,narration:['故事从这里开始','我记住了这一刻','最后，留下这份回忆'][i]+'。'+(p.note || theme)
+  }))}
+  const next = story.segments.map(s=>{
+    const photo = chosen.find(p=>p.id===String(s.photo_id))
+    if (!photo || typeof s.narration !== 'string') throw Error('故事与照片不匹配')
+    return {photo,text:s.narration}
+  })
+  if (!next.length) throw Error('没有可用段落')
+  draft = next
+  el('title').textContent = story.title || theme
+  el('segments').replaceChildren()
+  draft.forEach((segment,i)=>{
+    const card = node('article','')
+    const input = node('textarea','')
+    input.value = segment.text
+    input.oninput = () => segment.text = input.value
+    card.append(image(segment.photo),node('small','第 '+(i+1)+' 段 · 旁白'),input)
+    el('segments').append(card)
+  })
+  el('resume').hidden = false
+
+  openEditor()
+})
+function openEditor(){
+  notice('')
+  el('album').hidden = true
+  el('editor').hidden = false
+  scrollTo(0,0)
+}
+el('resume').onclick = openEditor
+function stop(){
+  clearInterval(timer)
+  timer = null
+  el('pause').textContent = '继续'
+}
+function show(i){
+  index = (i+draft.length)%draft.length
+  el('slide').src = draft[index].photo.url
+  el('caption').textContent = draft[index].text
+  el('position').textContent = (index+1)+' / '+draft.length
+}
+function start(){
+  stop()
+  el('pause').textContent = '暂停'
+  timer = setInterval(()=>index===draft.length-1 ? stop() : show(index+1),3500)
+}
+el('play').onclick = ()=>{ el('viewer').hidden=false; show(0); start() }
+el('prev').onclick = ()=>{ stop(); show(index-1) }
+el('next').onclick = ()=>{ stop(); show(index+1) }
+el('pause').onclick = ()=>{ if(timer) stop(); else {if(index===draft.length-1) show(0); start()} }
+window.goBack = ()=>{
+  if (!el('viewer').hidden){stop();el('viewer').hidden=true}
+  else if (!el('config').hidden) el('config').hidden=true
+  else if (!el('editor').hidden){el('editor').hidden=true;el('album').hidden=false}
+  else return false
+  return true
+}
+el('back').onclick = el('close').onclick = goBack
+</script></html>
+
